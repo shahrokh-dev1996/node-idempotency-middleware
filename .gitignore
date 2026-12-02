@@ -53,6 +53,9 @@ web_modules/
 # Optional eslint cache
 .eslintcache
 
+# Test coverage
+coverage/
+
 # Optional stylelint cache
 .stylelintcache
 
