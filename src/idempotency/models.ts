@@ -1,5 +1,3 @@
-export type IdempotencyStatus = 'PROCESSING' | 'COMPLETED';
-
 export type StoredResponse = {
   statusCode: number;
   body: unknown;
@@ -15,6 +13,8 @@ type IdempotencyRecordBase = {
 
 export type ProcessingIdempotencyRecord = IdempotencyRecordBase & {
   status: 'PROCESSING';
+  ownerToken: string;
+  leaseExpiresAt: Date;
 };
 
 export type CompletedIdempotencyRecord = IdempotencyRecordBase & {
@@ -23,5 +23,4 @@ export type CompletedIdempotencyRecord = IdempotencyRecordBase & {
 };
 
 export type IdempotencyRecord =
-  | ProcessingIdempotencyRecord
-  | CompletedIdempotencyRecord;
+  ProcessingIdempotencyRecord | CompletedIdempotencyRecord;

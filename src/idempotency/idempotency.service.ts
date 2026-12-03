@@ -1,11 +1,15 @@
+import { randomUUID } from 'node:crypto';
 import type { IdempotencyStore } from './idempotency-store.js';
+import type { IdempotencyConfig } from './idempotency-config.js';
+export {
+  DEFAULT_IDEMPOTENCY_TTL_MS,
+  DEFAULT_PROCESSING_LEASE_MS,
+} from './idempotency-config.js';
 import type {
   CompletedIdempotencyRecord,
   ProcessingIdempotencyRecord,
   StoredResponse,
 } from './models.js';
-
-export const DEFAULT_IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 export type IdempotencyCheckResult =
   | { type: 'proceed'; record: ProcessingIdempotencyRecord }
@@ -13,90 +17,120 @@ export type IdempotencyCheckResult =
   | { type: 'completed'; storedResponse: StoredResponse }
   | { type: 'processing' };
 
-export async function checkIdempotency(
-  store: IdempotencyStore,
-  idempotencyKey: string,
-  requestFingerprint: string,
-  ttlMs = DEFAULT_IDEMPOTENCY_TTL_MS,
-): Promise<IdempotencyCheckResult> {
-  const existingRecord = await store.findByKey(idempotencyKey);
+export class IdempotencyService {
+  constructor(
+    private readonly store: IdempotencyStore,
+    private readonly config: IdempotencyConfig,
+  ) {}
 
-  if (!existingRecord) {
-    const createdAt = new Date();
-    const record: ProcessingIdempotencyRecord = {
-      idempotencyKey,
-      requestFingerprint,
-      status: 'PROCESSING',
-      createdAt,
-      expiresAt: new Date(createdAt.getTime() + ttlMs),
+  async check(
+    storageKey: string,
+    requestFingerprint: string,
+  ): Promise<IdempotencyCheckResult> {
+    while (true) {
+      const createdAt = new Date();
+      const record: ProcessingIdempotencyRecord = {
+        idempotencyKey: storageKey,
+        requestFingerprint,
+        status: 'PROCESSING',
+        ownerToken: randomUUID(),
+        createdAt,
+        expiresAt: new Date(
+          createdAt.getTime() + this.config.completedRecordTtlMs,
+        ),
+        leaseExpiresAt: new Date(
+          createdAt.getTime() + this.config.processingLeaseMs,
+        ),
+      };
+
+      if (await this.store.createIfAbsent(record)) {
+        return { type: 'proceed', record };
+      }
+
+      const existingRecord = await this.store.findByKey(storageKey);
+
+      if (!existingRecord) {
+        continue;
+      }
+
+      if (existingRecord.requestFingerprint !== requestFingerprint) {
+        return { type: 'conflict' };
+      }
+
+      if (existingRecord.status === 'COMPLETED') {
+        return {
+          type: 'completed',
+          storedResponse: existingRecord.storedResponse,
+        };
+      }
+
+      return { type: 'processing' };
+    }
+  }
+
+  async complete(
+    storageKey: string,
+    ownerToken: string,
+    storedResponse: StoredResponse,
+  ): Promise<CompletedIdempotencyRecord> {
+    if (
+      !Number.isInteger(storedResponse.statusCode) ||
+      storedResponse.statusCode < 200 ||
+      storedResponse.statusCode >= 300
+    ) {
+      throw new Error(
+        'Only successful HTTP responses can complete an idempotency record',
+      );
+    }
+
+    const existingRecord = await this.store.findByKey(storageKey);
+
+    if (!existingRecord) {
+      throw new Error(
+        `Cannot complete missing idempotency record: ${storageKey}`,
+      );
+    }
+
+    if (existingRecord.status !== 'PROCESSING') {
+      throw new Error(
+        `Cannot complete idempotency record that is already completed: ${storageKey}`,
+      );
+    }
+
+    if (existingRecord.ownerToken !== ownerToken) {
+      throw new Error(
+        `Cannot complete idempotency record owned by a different request: ${storageKey}`,
+      );
+    }
+
+    const completedRecord: CompletedIdempotencyRecord = {
+      idempotencyKey: existingRecord.idempotencyKey,
+      requestFingerprint: existingRecord.requestFingerprint,
+      createdAt: existingRecord.createdAt,
+      expiresAt: existingRecord.expiresAt,
+      status: 'COMPLETED',
+      storedResponse,
     };
 
-    await store.save(record);
-
-    return { type: 'proceed', record };
-  }
-
-  if (existingRecord.requestFingerprint !== requestFingerprint) {
-    return { type: 'conflict' };
-  }
-
-  if (existingRecord.status === 'COMPLETED') {
-    return {
-      type: 'completed',
-      storedResponse: existingRecord.storedResponse,
-    };
-  }
-
-  return { type: 'processing' };
-}
-
-export async function completeIdempotency(
-  store: IdempotencyStore,
-  idempotencyKey: string,
-  storedResponse: StoredResponse,
-): Promise<CompletedIdempotencyRecord> {
-  const existingRecord = await store.findByKey(idempotencyKey);
-
-  if (!existingRecord) {
-    throw new Error(
-      `Cannot complete missing idempotency record: ${idempotencyKey}`,
+    const completed = await this.store.completeIfOwned(
+      completedRecord,
+      ownerToken,
     );
+    if (!completed) {
+      throw new Error(
+        `Cannot complete idempotency record that is no longer owned by this request: ${storageKey}`,
+      );
+    }
+
+    return completedRecord;
   }
 
-  if (existingRecord.status !== 'PROCESSING') {
-    throw new Error(
-      `Cannot complete idempotency record that is already completed: ${idempotencyKey}`,
-    );
+  async release(storageKey: string, ownerToken: string): Promise<void> {
+    const released = await this.store.releaseIfOwned(storageKey, ownerToken);
+    if (!released) {
+      throw new Error(
+        `Cannot release missing, completed, expired, or differently owned idempotency record: ${storageKey}`,
+      );
+    }
   }
-
-  const completedRecord: CompletedIdempotencyRecord = {
-    ...existingRecord,
-    status: 'COMPLETED',
-    storedResponse,
-  };
-
-  await store.update(completedRecord);
-
-  return completedRecord;
-}
-
-export async function releaseIdempotency(
-  store: IdempotencyStore,
-  idempotencyKey: string,
-): Promise<void> {
-  const existingRecord = await store.findByKey(idempotencyKey);
-
-  if (!existingRecord) {
-    throw new Error(
-      `Cannot release missing idempotency record: ${idempotencyKey}`,
-    );
-  }
-
-  if (existingRecord.status !== 'PROCESSING') {
-    throw new Error(
-      `Cannot release idempotency record that is already completed: ${idempotencyKey}`,
-    );
-  }
-
-  await store.delete(idempotencyKey);
 }

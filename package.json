@@ -9,10 +9,15 @@
     "start": "node dist/server.js",
     "lint": "eslint .",
     "format": "prettier --write --no-error-on-unmatched-pattern \"src/**/*.ts\" \"tests/**/*.ts\" \"*.{json,md,js}\" .prettierrc",
-    "test": "vitest run --passWithNoTests"
+    "test": "npm run test:unit && npm run test:integration",
+    "test:unit": "vitest run tests/request-fingerprint.test.ts tests/idempotency.service.test.ts tests/idempotency.middleware.test.ts",
+    "test:integration": "npm run test:redis && npm run test:http",
+    "test:redis": "vitest run tests/redis-idempotency-store.integration.test.ts",
+    "test:http": "vitest run tests/idempotency-http.integration.test.ts"
   },
   "dependencies": {
-    "express": "^5.3.0"
+    "express": "^5.3.0",
+    "redis": "^6.4.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

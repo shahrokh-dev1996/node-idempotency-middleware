@@ -1,214 +1,174 @@
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import {
-  checkIdempotency,
-  completeIdempotency,
-  DEFAULT_IDEMPOTENCY_TTL_MS,
-  releaseIdempotency,
-} from '../src/idempotency/idempotency.service.js';
-import { InMemoryIdempotencyStore } from '../src/idempotency/in-memory-idempotency-store.js';
+import { IdempotencyConfig } from '../src/idempotency/idempotency-config.js';
+import { IdempotencyService } from '../src/idempotency/idempotency.service.js';
+import type { IdempotencyStore } from '../src/idempotency/idempotency-store.js';
 import type {
-  CompletedIdempotencyRecord,
+  IdempotencyRecord,
   ProcessingIdempotencyRecord,
 } from '../src/idempotency/models.js';
 
-const idempotencyKey = 'key-1';
-const requestFingerprint = 'fingerprint-1';
-
-const createProcessingRecord = (): ProcessingIdempotencyRecord => ({
-  idempotencyKey,
-  requestFingerprint,
-  status: 'PROCESSING',
-  createdAt: new Date(),
-  expiresAt: new Date(Date.now() + DEFAULT_IDEMPOTENCY_TTL_MS),
-});
-
 const storedResponse = {
   statusCode: 201,
-  body: { result: 'created' },
+  body: { created: true },
   headers: { 'content-type': 'application/json' },
 };
 
-describe('checkIdempotency', () => {
-  it('creates a processing record and allows a new key to proceed', async () => {
-    const store = new InMemoryIdempotencyStore();
+function createStore(): IdempotencyStore {
+  const records = new Map<string, IdempotencyRecord>();
 
-    const result = await checkIdempotency(
-      store,
-      idempotencyKey,
-      requestFingerprint,
+  return {
+    async findByKey(key) {
+      return records.get(key) ?? null;
+    },
+    async createIfAbsent(record) {
+      if (records.has(record.idempotencyKey)) {
+        return false;
+      }
+      records.set(record.idempotencyKey, record);
+      return true;
+    },
+    async completeIfOwned(record, ownerToken) {
+      const current = records.get(record.idempotencyKey);
+      if (
+        !current ||
+        current.status !== 'PROCESSING' ||
+        current.ownerToken !== ownerToken
+      ) {
+        return false;
+      }
+      records.set(record.idempotencyKey, record);
+      return true;
+    },
+    async releaseIfOwned(key, ownerToken) {
+      const current = records.get(key);
+      if (
+        !current ||
+        current.status !== 'PROCESSING' ||
+        current.ownerToken !== ownerToken
+      ) {
+        return false;
+      }
+      records.delete(key);
+      return true;
+    },
+  };
+}
+
+function processingRecord(
+  idempotencyKey: string,
+  requestFingerprint: string,
+): ProcessingIdempotencyRecord {
+  const now = new Date();
+  return {
+    idempotencyKey,
+    requestFingerprint,
+    status: 'PROCESSING',
+    ownerToken: randomUUID(),
+    createdAt: now,
+    expiresAt: new Date(now.getTime() + 60_000),
+    leaseExpiresAt: new Date(now.getTime() + 60_000),
+  };
+}
+
+describe('idempotency service', () => {
+  it('claims a new key and allows the request to proceed', async () => {
+    const service = new IdempotencyService(
+      createStore(),
+      new IdempotencyConfig(),
     );
+    const result = await service.check('key-1', 'fingerprint');
 
     expect(result.type).toBe('proceed');
-    if (result.type !== 'proceed') {
-      throw new Error('Expected the new request to proceed');
+    if (result.type === 'proceed') {
+      expect(result.record.status).toBe('PROCESSING');
+      expect(result.record.requestFingerprint).toBe('fingerprint');
     }
+  });
 
-    expect(result.record).toMatchObject({
-      idempotencyKey,
-      requestFingerprint,
-      status: 'PROCESSING',
+  it('rejects a reused key with a different fingerprint', async () => {
+    const store = createStore();
+    const service = new IdempotencyService(store, new IdempotencyConfig());
+    const record = processingRecord('key-1', 'original');
+    await store.createIfAbsent(record);
+
+    await expect(service.check('key-1', 'different')).resolves.toEqual({
+      type: 'conflict',
     });
-    expect(result.record.expiresAt.getTime() - result.record.createdAt.getTime())
-      .toBe(DEFAULT_IDEMPOTENCY_TTL_MS);
-    await expect(store.findByKey(idempotencyKey)).resolves.toEqual(
-      result.record,
-    );
   });
 
-  it('uses a supplied TTL when creating a record', async () => {
-    const store = new InMemoryIdempotencyStore();
-    const ttlMs = 60 * 60 * 1000;
+  it('reports an existing matching processing request', async () => {
+    const store = createStore();
+    const service = new IdempotencyService(store, new IdempotencyConfig());
+    await store.createIfAbsent(processingRecord('key-1', 'same'));
 
-    const result = await checkIdempotency(
-      store,
-      idempotencyKey,
-      requestFingerprint,
-      ttlMs,
-    );
-
-    expect(result.type).toBe('proceed');
-    if (result.type !== 'proceed') {
-      throw new Error('Expected the new request to proceed');
-    }
-
-    expect(result.record.expiresAt.getTime() - result.record.createdAt.getTime())
-      .toBe(ttlMs);
+    await expect(service.check('key-1', 'same')).resolves.toEqual({
+      type: 'processing',
+    });
   });
 
-  it('returns a conflict for an existing key with a different fingerprint', async () => {
-    const store = new InMemoryIdempotencyStore();
-    await store.save(createProcessingRecord());
+  it('replays the stored response for an existing completed request', async () => {
+    const store = createStore();
+    const service = new IdempotencyService(store, new IdempotencyConfig());
+    const record = processingRecord('key-1', 'same');
+    await store.createIfAbsent(record);
+    await service.complete('key-1', record.ownerToken, storedResponse);
 
-    await expect(
-      checkIdempotency(store, idempotencyKey, 'different-fingerprint'),
-    ).resolves.toEqual({ type: 'conflict' });
-  });
-
-  it('returns the stored response for a matching completed record', async () => {
-    const store = new InMemoryIdempotencyStore();
-    const completedRecord: CompletedIdempotencyRecord = {
-      ...createProcessingRecord(),
-      status: 'COMPLETED',
-      storedResponse: {
-        statusCode: 201,
-        body: { result: 'created' },
-        headers: { 'content-type': 'application/json' },
-      },
-    };
-    await store.save(completedRecord);
-
-    await expect(
-      checkIdempotency(store, idempotencyKey, requestFingerprint),
-    ).resolves.toEqual({
+    await expect(service.check('key-1', 'same')).resolves.toEqual({
       type: 'completed',
-      storedResponse: completedRecord.storedResponse,
+      storedResponse,
     });
   });
 
-  describe('releaseIdempotency', () => {
-    it('deletes a processing record', async () => {
-      const store = new InMemoryIdempotencyStore();
-      await store.save(createProcessingRecord());
+  it('completes and releases only the active owner record', async () => {
+    const store = createStore();
+    const service = new IdempotencyService(store, new IdempotencyConfig());
+    const claim = await service.check('key-1', 'same');
+    if (claim.type !== 'proceed') {
+      throw new Error('Expected request to claim the key');
+    }
 
-      await releaseIdempotency(store, idempotencyKey);
-
-      await expect(store.findByKey(idempotencyKey)).resolves.toBeNull();
-    });
-
-    it('rejects release of a completed record without deleting it', async () => {
-      const store = new InMemoryIdempotencyStore();
-      const completedRecord: CompletedIdempotencyRecord = {
-        ...createProcessingRecord(),
-        status: 'COMPLETED',
-        storedResponse,
-      };
-      await store.save(completedRecord);
-
-      await expect(
-        releaseIdempotency(store, idempotencyKey),
-      ).rejects.toThrow(
-        `Cannot release idempotency record that is already completed: ${idempotencyKey}`,
-      );
-      await expect(store.findByKey(idempotencyKey)).resolves.toEqual(
-        completedRecord,
-      );
-    });
-
-    it('rejects release when the record does not exist', async () => {
-      const store = new InMemoryIdempotencyStore();
-
-      await expect(
-        releaseIdempotency(store, idempotencyKey),
-      ).rejects.toThrow(
-        `Cannot release missing idempotency record: ${idempotencyKey}`,
-      );
-    });
-  });
-
-  describe('completeIdempotency', () => {
-    it('completes a processing record and stores its response', async () => {
-      const store = new InMemoryIdempotencyStore();
-      const processingRecord = createProcessingRecord();
-      await store.save(processingRecord);
-
-      const completedRecord = await completeIdempotency(
-        store,
-        idempotencyKey,
-        storedResponse,
-      );
-
-      expect(completedRecord).toMatchObject({
-        idempotencyKey,
-        requestFingerprint,
-        status: 'COMPLETED',
-        storedResponse,
-      });
-      expect(completedRecord.expiresAt).toEqual(processingRecord.expiresAt);
-      await expect(store.findByKey(idempotencyKey)).resolves.toEqual(
-        completedRecord,
-      );
-    });
-
-    it('rejects completion when the record does not exist', async () => {
-      const store = new InMemoryIdempotencyStore();
-
-      await expect(
-        completeIdempotency(store, idempotencyKey, storedResponse),
-      ).rejects.toThrow(
-        `Cannot complete missing idempotency record: ${idempotencyKey}`,
-      );
-    });
-
-    it('rejects completion when the record is already completed', async () => {
-      const store = new InMemoryIdempotencyStore();
-      const completedRecord: CompletedIdempotencyRecord = {
-        ...createProcessingRecord(),
-        status: 'COMPLETED',
-        storedResponse: {
-          statusCode: 202,
-          body: { result: 'original' },
-          headers: { 'content-type': 'application/json' },
-        },
-      };
-      await store.save(completedRecord);
-
-      await expect(
-        completeIdempotency(store, idempotencyKey, storedResponse),
-      ).rejects.toThrow(
-        `Cannot complete idempotency record that is already completed: ${idempotencyKey}`,
-      );
-      await expect(store.findByKey(idempotencyKey)).resolves.toEqual(
-        completedRecord,
-      );
-    });
-  });
-
-  it('reports an in-progress result for a matching processing record', async () => {
-    const store = new InMemoryIdempotencyStore();
-    await store.save(createProcessingRecord());
+    const completed = await service.complete(
+      'key-1',
+      claim.record.ownerToken,
+      storedResponse,
+    );
+    expect(completed.status).toBe('COMPLETED');
 
     await expect(
-      checkIdempotency(store, idempotencyKey, requestFingerprint),
-    ).resolves.toEqual({ type: 'processing' });
+      service.release('key-1', claim.record.ownerToken),
+    ).rejects.toThrow('Cannot release');
+  });
+
+  it('releases a processing record when its owner confirms failure', async () => {
+    const store = createStore();
+    const service = new IdempotencyService(store, new IdempotencyConfig());
+    const claim = await service.check('key-1', 'same');
+    if (claim.type !== 'proceed') {
+      throw new Error('Expected request to claim the key');
+    }
+
+    await expect(
+      service.release('key-1', claim.record.ownerToken),
+    ).resolves.toBeUndefined();
+    await expect(service.check('key-1', 'same')).resolves.toMatchObject({
+      type: 'proceed',
+    });
+  });
+
+  it('does not complete a record with an unsuccessful HTTP status', async () => {
+    const store = createStore();
+    const service = new IdempotencyService(store, new IdempotencyConfig());
+    const claim = await service.check('key-1', 'same');
+    if (claim.type !== 'proceed') {
+      throw new Error('Expected request to claim the key');
+    }
+
+    await expect(
+      service.complete('key-1', claim.record.ownerToken, {
+        ...storedResponse,
+        statusCode: 500,
+      }),
+    ).rejects.toThrow('Only successful HTTP responses');
   });
 });
